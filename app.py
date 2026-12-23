@@ -285,8 +285,31 @@ def _mic_raw_frontend(frontend):
     return frontend.replace(MIC_RAW_OLD, MIC_RAW_NEW, 1)
 
 
+def _stamp_dismiss_frontend(frontend):
+    """みまもりから届いた応援スタンプ：押したら消す（この端末で覚える）。「全体」あては送ってから1日で自動的に消す。
+
+    受け取り（メダル・メッセージ）は本体の通知で行うので、ここで消しても受け取りには影響しない。
+    """
+    patches = [
+        (" function stampStrip(){",
+         """ const STAMP_GONE_KEY='cm_stamp_dismissed_v1',STAMP_GENERAL_MS=86400000,stampGoneNow=new Set();
+ function stampGoneIds(){try{const v=JSON.parse(localStorage.getItem(STAMP_GONE_KEY));return Array.isArray(v)?v:[]}catch{return []}}
+ function stampGone(r){return stampGoneNow.has(r.id)||stampGoneIds().includes(r.id)||(r.target_type==='general'&&Date.now()-Date.parse(r.created_at)>STAMP_GENERAL_MS)}
+ function stampDismiss(id){stampGoneNow.add(id);try{localStorage.setItem(STAMP_GONE_KEY,JSON.stringify([...stampGoneIds().filter(x=>x!==id),id].slice(-200)))}catch{}}
+ function stampStrip(){"""),
+        ("const applicable=rows.filter(r=>r.target_type==='general'||", "const applicable=rows.filter(r=>!stampGone(r)).filter(r=>r.target_type==='general'||"),
+        ("if(!applicable.length){old?.remove();return}", "if(!applicable.length){if(old){old.remove();a.resize?.()}return}"),
+        ("b.setAttribute('aria-label',d.label+'・送信者を確認')", "b.setAttribute('aria-label',d.label+'・送信者を確認して消す')"),
+        ("b.onclick=()=>cmShowSupporter(actor.name);", "b.onclick=()=>{stampDismiss(r.id);stampStrip();cmShowSupporter(actor.name)};"),
+    ]
+    for before, after in patches:
+        assert frontend.count(before) == 1, before
+        frontend = frontend.replace(before, after, 1)
+    return frontend
+
+
 def frontend_html():
-    return _mic_raw_frontend(HTML_TEMPLATE)
+    return _stamp_dismiss_frontend(_mic_raw_frontend(HTML_TEMPLATE))
 
 def process_component_delivery(st,message):
     """Replay an ACK for a retried UUID without repeating its writes."""
