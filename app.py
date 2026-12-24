@@ -308,8 +308,253 @@ def _stamp_dismiss_frontend(frontend):
     return frontend
 
 
+import streamlit as st
+
+# ── 読み上げの音声（2026-12-24、ちょこまな共通） ──────────────────────────────
+# 端末の合成音声はアプリからイントネーションを指定できず、読みや高低がくずれることがある。
+# そこで、読み上げをクラウドの日本語音声（Azure AI Speech。Supabase の Edge Function「chokomana-tts」経由）で行う。
+# ・画面側は speechSynthesis.speak / cancel を包むだけなので、各画面の読み上げ処理（カラオケ表示・速度・聞き終わりの判定）はそのまま動く。
+# ・一度作った音声は Supabase に保存して使い回す（同じ文は2回目から通信1回・Azure の文字数は増えない）。
+# ・音声が取れないとき（未設定・通信失敗）は、これまでどおり端末の音声で読む。
+# ・無料枠を使い切ったときは新しい音声を作りに行かず、保存済みの文だけクラウド音声、新しい文は端末の音声で読む（来月に自動で戻る）。
+# ・Azure のキーは Supabase 側だけに置く。ここで画面に渡すのは、日替わりの合言葉（キーそのものではない）だけ。
+CM_CLOUD_TTS_JS = r"""/* ちょこまな共通：読み上げをクラウドの日本語音声（Azure、Supabase の chokomana-tts 経由）に切り替える。
+   既存の speechSynthesis.speak / cancel をそのまま包むので、各アプリの読み上げ処理は変えない。
+   音声が取れないとき（未設定・通信失敗）は、これまでどおり端末の音声で読む。
+   無料枠を使い切ったとき（limited）は新しい音声を作りに行かず、保存済みの文だけクラウド音声、新しい文は端末の音声で読む。 v2 */
+(()=>{
+ if(window.cmCloudTts)return;
+ const api=window.cmCloudTts={active:false,maxWait:2200,prefetch(){},configure(){}};
+ const synth=window.speechSynthesis;
+ if(!synth||typeof SpeechSynthesisUtterance==='undefined'||typeof fetch!=='function'||typeof Audio==='undefined')return;
+ const proto=Object.getPrototypeOf(synth);
+ const native={speak:synth.speak.bind(synth),cancel:synth.cancel.bind(synth),pause:synth.pause.bind(synth),resume:synth.resume.bind(synth)};
+ const nativeFlag=name=>{try{return !!Object.getOwnPropertyDescriptor(proto,name).get.call(synth)}catch(e){return false}};
+ let cfg=null,info=null,pingAt=0,pinging=null,failures=0,retryAt=0,postAt=0;
+ let queue=[],current=null,serial=0,audio=null;
+ const clips=new Map();
+ const clean=t=>String(t??'').normalize('NFC').replace(/[\u0000-\u001f\u007f]/g,' ').replace(/\s+/g,' ').trim();
+ const usable=t=>!!t&&!!info&&t.length<=(info.max||600)&&/[\p{L}\p{N}]/u.test(t);
+ const japanese=u=>u.lang?/^ja/i.test(u.lang):/[\u3040-\u30ff\u4e00-\u9fff]/.test(u.text||'');
+ const clamp=(v,lo,hi)=>Math.min(hi,Math.max(lo,Number.isFinite(+v)?+v:1));
+ function setActive(){api.active=!!(cfg&&info&&info.enabled&&Date.now()>=retryAt)}
+ function ping(force){
+  if(!cfg||pinging)return pinging;
+  if(!force&&info&&Date.now()-pingAt<(info.enabled?(info.limited?600000:1800000):120000))return null;
+  pingAt=Date.now();
+  pinging=fetch(cfg.url,{cache:'no-store'}).then(r=>r.ok?r.json():null).then(j=>{if(j&&typeof j.enabled==='boolean'){info=j;setActive()}}).catch(()=>{}).finally(()=>{pinging=null});
+  return pinging;
+ }
+ api.configure=c=>{
+  if(!c||typeof c.url!=='string'||typeof c.token!=='string'||!/^(https:\/\/|http:\/\/(127\.0\.0\.1|localhost)[:\/])/.test(c.url))return;
+  const changed=!cfg||cfg.url!==c.url;
+  cfg={url:c.url,token:c.token};
+  if(changed)info=null;
+  setActive();ping(changed);
+ };
+ addEventListener('message',e=>{const d=e.data;if(d&&d.type==='streamlit:render'&&d.args&&d.args.cm_tts)api.configure(d.args.cm_tts)});
+ function trouble(status){
+  if(status===503){if(info)info.enabled=false;pingAt=Date.now()}
+  else if(status===401)retryAt=Date.now()+600000;
+  else if(++failures>=3){failures=0;retryAt=Date.now()+120000}
+  setActive();
+  if(retryAt>Date.now())setTimeout(setActive,retryAt-Date.now()+50);
+ }
+ async function sha256(text){
+  if(!(window.crypto&&crypto.subtle))return null;
+  const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+  return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+ }
+ async function download(text){
+  try{
+   const hash=await sha256(info.voice+'\n'+text).catch(()=>null);
+   if(hash&&info.base){
+    const r=await fetch(info.base+hash+'.mp3').catch(()=>null);
+    if(r&&r.ok){const b=await r.blob();if(b.size>200){failures=0;return URL.createObjectURL(b)}}
+   }
+   // 無料枠を使い切っている間・混み合っている間は、新しい音声を作りに行かない（待たせずに端末の音声で読む）。
+   if(info.limited||Date.now()<postAt)return null;
+   const r=await fetch(cfg.url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,token:cfg.token})});
+   if(r.status===429){
+    const j=await r.json().catch(()=>null);
+    if(j&&j.error==='busy')postAt=Date.now()+Math.min(300,Math.max(10,+j.retry||30))*1000;
+    else{info.limited=true;pingAt=Date.now()}
+    return null;
+   }
+   if(!r.ok){trouble(r.status);return null}
+   const b=await r.blob();
+   if(b.size<=200){trouble(0);return null}
+   failures=0;return URL.createObjectURL(b);
+  }catch(e){trouble(0);return null}
+ }
+ function load(raw){
+  const text=clean(raw);
+  if(!api.active||!usable(text))return Promise.resolve(null);
+  let p=clips.get(text);
+  if(p){clips.delete(text);clips.set(text,p);return p}
+  p=download(text).then(url=>{if(!url)clips.delete(text);return url});
+  clips.set(text,p);
+  if(clips.size>80){const [old,op]=clips.entries().next().value;clips.delete(old);op.then(u=>{if(u&&!(current&&current.url===u))URL.revokeObjectURL(u)})}
+  return p;
+ }
+ api.prefetch=list=>{
+  if(!api.active)return;
+  (Array.isArray(list)?list:[list]).slice(0,8).forEach(t=>{load(t)});
+ };
+ function fire(u,type,init){
+  let ev=null;
+  const base={utterance:u,charIndex:0,charLength:0,elapsedTime:0,name:''};
+  try{ev=type==='error'?new SpeechSynthesisErrorEvent('error',{...base,...init}):new SpeechSynthesisEvent(type,{...base,...init})}
+  catch(e){
+   ev=new Event(type);
+   for(const [k,v] of Object.entries({...base,...init}))try{Object.defineProperty(ev,k,{value:v})}catch(x){}
+  }
+  try{u.dispatchEvent(ev)}catch(e){}
+ }
+ function stopAudio(){
+  if(!audio)return;
+  audio.onplaying=audio.onended=audio.onerror=null;
+  try{audio.pause()}catch(e){}
+  audio.removeAttribute('src');
+ }
+ function finish(c){
+  clearInterval(c.timer);
+  if(current===c)current=null;
+  pump();
+ }
+ function useNative(c){
+  if(current!==c)return;
+  c.native=true;
+  let guard=null;
+  const done=()=>{clearTimeout(guard);c.u.removeEventListener('end',done);c.u.removeEventListener('error',done);finish(c)};
+  c.u.addEventListener('end',done);c.u.addEventListener('error',done);
+  guard=setTimeout(done,4000+String(c.u.text||'').length*450);
+  try{native.speak(c.u)}catch(e){done()}
+ }
+ function play(c,url){
+  const u=c.u,text=String(u.text||''),a=audio??=new Audio();
+  stopAudio();
+  c.url=url;
+  const rate=clamp(u.rate,.5,3);
+  a.preload='auto';a.src=url;
+  try{a.preservesPitch=true}catch(e){}
+  a.defaultPlaybackRate=rate;a.playbackRate=rate;
+  try{a.volume=clamp(u.volume,0,1)}catch(e){}
+  let last=-1;
+  a.onplaying=()=>{
+   if(current!==c||c.started)return;
+   c.started=true;c.at=performance.now();
+   a.playbackRate=rate;
+   fire(u,'start');
+   c.timer=setInterval(()=>{
+    if(current!==c||!(a.duration>0)||!Number.isFinite(a.duration))return;
+    const i=Math.min(text.length-1,Math.floor(text.length*a.currentTime/a.duration));
+    if(i>last){last=i;fire(u,'boundary',{charIndex:i,charLength:1,name:'word',elapsedTime:(performance.now()-c.at)/1000})}
+   },90);
+  };
+  a.onended=()=>{
+   if(current!==c)return;
+   stopAudio();
+   fire(u,'end',{charIndex:text.length,elapsedTime:(performance.now()-(c.at||performance.now()))/1000});
+   finish(c);
+  };
+  a.onerror=()=>{
+   if(current!==c)return;
+   stopAudio();
+   if(!c.started){useNative(c);return}
+   fire(u,'error',{error:'synthesis-failed'});finish(c);
+  };
+  try{
+   const p=a.play();
+   if(p&&p.catch)p.catch(()=>{if(current===c&&!c.started){stopAudio();useNative(c)}});
+  }catch(e){stopAudio();useNative(c)}
+ }
+ function pump(){
+  if(current||!queue.length)return;
+  const c=current={u:queue.shift(),id:++serial,started:false,native:false,paused:false,timer:null,url:null};
+  if(!api.active){useNative(c);return}
+  let decided=false;
+  const wait=setTimeout(()=>{if(!decided&&current===c){decided=true;useNative(c)}},api.maxWait);
+  load(c.u.text).then(url=>{
+   if(decided||current!==c)return;
+   decided=true;clearTimeout(wait);
+   if(url)play(c,url);else useNative(c);
+  });
+ }
+ synth.speak=function(u){
+  if(cfg)ping(false);
+  if(!(u instanceof SpeechSynthesisUtterance)||!japanese(u)||(!api.active&&!current&&!queue.length))return native.speak(u);
+  queue.push(u);
+  if(api.active)load(u.text);
+  pump();
+ };
+ synth.cancel=function(){
+  const c=current,waiting=queue;
+  queue=[];current=null;serial++;
+  if(c&&!c.native){
+   clearInterval(c.timer);stopAudio();
+   setTimeout(()=>fire(c.u,'error',{error:c.started?'interrupted':'canceled'}),0);
+  }
+  waiting.forEach(u=>setTimeout(()=>fire(u,'error',{error:'canceled'}),0));
+  return native.cancel();
+ };
+ synth.pause=function(){
+  if(current&&!current.native&&current.started&&audio&&!audio.paused){current.paused=true;try{audio.pause()}catch(e){}}
+  return native.pause();
+ };
+ synth.resume=function(){
+  if(current&&!current.native&&current.paused&&audio){current.paused=false;const p=audio.play();if(p&&p.catch)p.catch(()=>{})}
+  return native.resume();
+ };
+ try{
+  Object.defineProperty(synth,'speaking',{configurable:true,get:()=>!!current||nativeFlag('speaking')});
+  Object.defineProperty(synth,'pending',{configurable:true,get:()=>queue.length>0||nativeFlag('pending')});
+  Object.defineProperty(synth,'paused',{configurable:true,get:()=>!!(current&&current.paused)||nativeFlag('paused')});
+ }catch(e){}
+})();"""
+
+_CM_TTS_FAILED_AT = [0.0]
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cm_tts_shared_secret(url, _key):
+    import json as _json, urllib.request as _request
+    headers = {'apikey': _key, 'Accept': 'application/json'}
+    if _key.startswith('eyJ'):
+        headers['Authorization'] = 'Bearer ' + _key
+    request = _request.Request(url + '/rest/v1/chokomana_tts_config?select=secret&limit=1', headers=headers)
+    with _request.urlopen(request, timeout=6) as response:
+        rows = _json.loads(response.read().decode('utf-8'))
+    return str(rows[0]['secret'])
+
+def cm_tts_config(url, key):
+    import hmac as _hmac, hashlib as _hashlib, time as _time
+    from datetime import datetime as _dt, timezone as _tz
+    url = str(url or '').strip().rstrip('/'); key = str(key or '').strip()
+    if not url or not key or _time.time() - _CM_TTS_FAILED_AT[0] < 300:
+        return None
+    try:
+        shared = _cm_tts_shared_secret(url, key)
+    except Exception:
+        _CM_TTS_FAILED_AT[0] = _time.time()
+        return None
+    day = _dt.now(_tz.utc).strftime('%Y-%m-%d')
+    return {'url': url + '/functions/v1/chokomana-tts',
+            'token': _hmac.new(shared.encode(), ('cm-tts:' + day).encode(), _hashlib.sha256).hexdigest()}
+
+
+def _cm_cloud_tts_frontend(frontend, config=None):
+    # 画面のどのプログラムよりも先に読み込む（最初の <script> の前に入れる）。
+    # config を渡したときは、その場で接続先を教える（部品の引数で受け取れない画面用）。
+    extra = ''
+    if config:
+        import json as _json
+        extra = '<script>window.cmCloudTts&&cmCloudTts.configure(' + _json.dumps(config) + ')</script>\n'
+    cut = frontend.index('<script>')
+    return frontend[:cut] + '<script>' + CM_CLOUD_TTS_JS + '</script>\n' + extra + frontend[cut:]
+
+
 def frontend_html():
-    return _stamp_dismiss_frontend(_mic_raw_frontend(HTML_TEMPLATE))
+    return _cm_cloud_tts_frontend(_stamp_dismiss_frontend(_mic_raw_frontend(HTML_TEMPLATE)))
 
 def process_component_delivery(st,message):
     """Replay an ACK for a retried UUID without repeating its writes."""
@@ -425,6 +670,7 @@ def _run_streamlit():
     check_graduation()
     last_result=st.session_state.get("_kana_last_result",None)
     message=component(hub_speech_speed=st.query_params.get('cm_speech_speed'),result=last_result,chokomana_home_url=hub,
+       cm_tts=cm_tts_config(*_moji_config(st.secrets)),
        graduated_units=st.session_state.get('_cm_graduation_units', []),
        server_startup_ms=round((time.perf_counter()-run_t0)*1000,2),default=None,key="kana_client_"+st.session_state.get("_moji_launch_instance","standalone")[:16])
     if isinstance(message,dict) and process_component_delivery(st,message):
